@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "serial-mcp-rs": {
+      "command": "${workspaceFolder}/serial-mcp-rs/target/release/serial-mcp-rs",
+      "env": {
+        "SERIAL_BAUD_RATE": "9600",
+        "SERIAL_BUFFER_LENGTH": "100"
+      }
+    }
+  }
+}
+

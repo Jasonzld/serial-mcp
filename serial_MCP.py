@@ -140,8 +140,7 @@ class SerialClient:
         logger.info("Serial receive loop started")
         read_errors = 0
         max_consecutive_errors = 5
-        partial_message = ""
-        
+
         while not self.is_closing:
             try:
                 if self.serial_port and self.serial_port.is_open:
@@ -150,49 +149,38 @@ class SerialClient:
                             # Read raw bytes
                             raw_data = self.serial_port.read(self.serial_port.in_waiting)
                             
-                            # Decode with error handling
+                            # Store raw bytes and try to decode
+                            timestamp = datetime.now().isoformat()
+
+                            # Try UTF-8 decode for text-based protocols
                             try:
-                                data = raw_data.decode('utf-8', errors='ignore')
+                                text_data = raw_data.decode('utf-8', errors='strict')
+                                # Successfully decoded as text - split by lines
+                                lines = text_data.split('\n')
+                                for line in lines:
+                                    line = line.strip()
+                                    if line and len(line) <= 1000:
+                                        message_with_timestamp = {
+                                            "timestamp": timestamp,
+                                            "message": line,
+                                            "type": "text"
+                                        }
+                                        async with self.lock:
+                                            self.buffer.append(message_with_timestamp)
+                                            logger.debug(f"Received text at {timestamp}: {line}")
                             except UnicodeDecodeError:
-                                logger.warning("Failed to decode message, skipping")
-                                continue
-                                
-                            # Handle partial messages
-                            partial_message += data
-                            
-                            # Split into complete lines
-                            lines = partial_message.split('\n')
-                            
-                            # If the last line doesn't end with \n, it's a partial message
-                            if not partial_message.endswith('\n'):
-                                partial_message = lines[-1]
-                                lines = lines[:-1]
-                            else:
-                                partial_message = ""
-                            
-                            # Process complete lines
-                            for line in lines:
-                                line = line.strip()
-                                if line:
-                                    # Basic message validation
-                                    if len(line) > 1000:  # Skip unreasonably long messages
-                                        logger.warning(f"Skipping long message: {line[:50]}...")
-                                        continue
-                                        
-                                    if any(c not in string.printable for c in line):  # Skip messages with non-printable chars
-                                        logger.warning(f"Skipping message with non-printable characters: {line[:50]}...")
-                                        continue
-                                        
-                                    # Add timestamp to message
-                                    timestamp = datetime.now().isoformat()
+                                # Binary data (like HMI commands) - store as hex string
+                                hex_string = ' '.join(f'{b:02X}' for b in raw_data)
+                                if len(raw_data) <= 1000:
                                     message_with_timestamp = {
                                         "timestamp": timestamp,
-                                        "message": line
+                                        "message": hex_string,
+                                        "raw_bytes": list(raw_data),
+                                        "type": "binary"
                                     }
-                                        
                                     async with self.lock:
                                         self.buffer.append(message_with_timestamp)
-                                        logger.debug(f"Received at {timestamp}: {line}")
+                                        logger.debug(f"Received binary at {timestamp}: {hex_string}")
                                         
                             # Reset error counter on successful read
                             read_errors = 0
@@ -206,7 +194,8 @@ class SerialClient:
                                 server_state.mode = ConnectionMode.DISCONNECTED
                                 break
                             await asyncio.sleep(0.1)
-                await asyncio.sleep(0.01)
+                # Reduced frequency - sleep for 50ms instead of 10ms to reduce CPU usage
+                await asyncio.sleep(0.05)
             except asyncio.CancelledError:
                 logger.info("Receive loop task cancelled")
                 break
@@ -625,13 +614,98 @@ class ConfigureSerialInput(BaseModel):
 class DelayInput(BaseModel):
     delay: float
 
+class SendHexInput(BaseModel):
+    hex_string: str
+    delay_ms: int = 50
+
 @mcp.tool()
-async def init_serial(input: InitSerialInput) -> dict:
+async def send_hex(hex_string: str, delay_ms: int = 50) -> dict:
+    """Send raw hex bytes through the serial connection.
+
+    Convenient for sending HMI commands or other binary protocols.
+
+    Args:
+        hex_string: Hex string like "EE 01 FF FC FF FF" or "EE01FFFCFFFF"
+        delay_ms: Delay in milliseconds after sending (default: 50)
+
+    Returns:
+        dict: Status of the send operation
+    """
+    if server_state.mode == ConnectionMode.DISCONNECTED:
+        logger.warning("Attempted to send hex while disconnected")
+        ports_result = await serial_client.list_ports()
+        available_ports = [p.get("device") for p in ports_result.get("ports", [])]
+
+        return {
+            "success": False,
+            "status": "not_connected",
+            "message": "Serial not connected. Please initialize a connection first.",
+            "available_ports": available_ports
+        }
+
+    try:
+        # Parse hex string (remove spaces and convert to bytes)
+        hex_clean = hex_string.replace(" ", "").replace("0x", "")
+
+        # Validate hex string
+        if not all(c in '0123456789ABCDEFabcdef' for c in hex_clean):
+            return {
+                "success": False,
+                "status": "error",
+                "message": f"Invalid hex string: {hex_string}"
+            }
+
+        if len(hex_clean) % 2 != 0:
+            return {
+                "success": False,
+                "status": "error",
+                "message": f"Hex string must have even length: {hex_string}"
+            }
+
+        # Convert to bytes
+        data_bytes = bytes.fromhex(hex_clean)
+
+        # Send via serial port
+        if not serial_client.serial_port or not serial_client.serial_port.is_open:
+            return {
+                "success": False,
+                "status": "error",
+                "message": "Serial port not open"
+            }
+
+        bytes_written = serial_client.serial_port.write(data_bytes)
+        serial_client.serial_port.flush()
+
+        # Delay if specified
+        if delay_ms > 0:
+            await asyncio.sleep(delay_ms / 1000.0)
+
+        hex_display = ' '.join(f'{b:02X}' for b in data_bytes)
+        logger.info(f"Sent hex: {hex_display} ({bytes_written} bytes)")
+
+        return {
+            "success": True,
+            "status": "success",
+            "bytes_written": bytes_written,
+            "hex_sent": hex_display,
+            "message": f"Sent {bytes_written} bytes"
+        }
+
+    except Exception as e:
+        logger.error(f"Failed to send hex: {str(e)}")
+        return {
+            "success": False,
+            "status": "error",
+            "message": str(e)
+        }
+
+@mcp.tool()
+async def init_serial(port: str, baudrate: int = 9600, buffer_length: int = 100) -> dict:
     """Initialize the serial connection with the specified parameters."""
     try:
-        logger.info(f"Initializing serial connection on port {input.port} with baudrate {input.baudrate}")
+        logger.info(f"Initializing serial connection on port {port} with baudrate {baudrate}")
         
-        result = await serial_client.init(input.port, input.baudrate, input.buffer_length)
+        result = await serial_client.init(port, baudrate, buffer_length)
         
         if result.get("status") == "initialized":
             mode = result.get("mode", "unknown")
@@ -640,9 +714,9 @@ async def init_serial(input: InitSerialInput) -> dict:
                 "success": True, 
                 "status": result.get("status"), 
                 "mode": mode,
-                "port": input.port,
-                "baudrate": input.baudrate,
-                "message": f"Serial connection initialized in {mode} mode on {input.port} at {input.baudrate} baud",
+                "port": port,
+                "baudrate": baudrate,
+                "message": f"Serial connection initialized in {mode} mode on {port} at {baudrate} baud",
                 "warning": result.get("warning", None)
             }
         else:
@@ -658,7 +732,7 @@ async def init_serial(input: InitSerialInput) -> dict:
         return {"success": False, "status": "error", "message": str(e)}
 
 @mcp.tool()
-async def send_message(input: SendMessageInput) -> dict:
+async def send_message(message: str, wait_for_response: bool = False, response_timeout: float = 0.5, send_timeout: float = 1.0) -> dict:
     """Send a message through the serial connection and optionally wait for a response."""
     # Check if we're in disconnected mode and need to handle gracefully
     if server_state.mode == ConnectionMode.DISCONNECTED:
@@ -679,22 +753,22 @@ async def send_message(input: SendMessageInput) -> dict:
         }
         
     try:
-        logger.debug(f"Sending message: {input.message}")
-        result = await serial_client.send(input.message, timeout=input.send_timeout)
+        logger.debug(f"Sending message: {message}")
+        result = await serial_client.send(message, timeout=send_timeout)
         
         if result.get("status") == "success":
             mode = result.get("mode", "unknown")
             bytes_written = result.get("bytes_written", 0)
-            logger.info(f"Message sent ({mode} mode): {input.message}")
+            logger.info(f"Message sent ({mode} mode): {message}")
             
             # Check for response if requested
             response_status = "not_checked"
             response_messages = []
             
-            if input.wait_for_response:
+            if wait_for_response:
                 try:
                     # First wait for the specified delay before checking for response
-                    await asyncio.sleep(input.response_timeout)
+                    await asyncio.sleep(response_timeout)
                     
                     # Then check for any messages that arrived during the wait
                     response = await serial_client.read(wait=False)
@@ -754,7 +828,7 @@ async def send_message(input: SendMessageInput) -> dict:
         }
 
 @mcp.tool()
-async def read_message(input: ReadMessageInput) -> dict:
+async def read_message(wait: bool = False, timeout: float = 1.0) -> dict:
     """Read messages from the serial connection."""
     # Check if we're in disconnected mode and need to handle gracefully
     if server_state.mode == ConnectionMode.DISCONNECTED:
@@ -773,8 +847,8 @@ async def read_message(input: ReadMessageInput) -> dict:
         }
     
     try:
-        logger.debug(f"Reading messages (wait={input.wait}, timeout={input.timeout})")
-        result = await serial_client.read(input.wait, input.timeout)
+        logger.debug(f"Reading messages (wait={wait}, timeout={timeout})")
+        result = await serial_client.read(wait, timeout)
         
         if result.get("status") == "success":
             messages = result.get("messages", [])
@@ -872,19 +946,19 @@ async def list_serial_ports() -> dict:
         return {"success": False, "status": "error", "message": str(e), "ports": []}
 
 @mcp.tool()
-async def configure_serial(input: ConfigureSerialInput) -> dict:
+async def configure_serial(port: Optional[str] = None, baudrate: Optional[int] = None, list_ports: bool = False) -> dict:
     """Configure the serial port after server is already running.
     Use this to change ports or baudrate without restarting the server.
     If list_ports is True, it will just list available ports.
     """
     try:
-        if input.list_ports:
+        if list_ports:
             # Just list the ports
             logger.info("Listing available serial ports")
             return await list_serial_ports()
                 
         # Configure port and baudrate
-        if not input.port and input.baudrate is None:
+        if not port and baudrate is None:
             # Return current configuration if nothing specified
             current_state = serial_client.get_state()
             return {
@@ -903,8 +977,8 @@ async def configure_serial(input: ConfigureSerialInput) -> dict:
         current_buffer = server_state.buffer_length or int(os.environ.get(ENV_BUFFER, DEFAULT_BUFFER))
         
         # Update with new values if provided
-        config_port = input.port if input.port is not None else current_port
-        config_baudrate = input.baudrate if input.baudrate is not None else current_baudrate
+        config_port = port if port is not None else current_port
+        config_baudrate = baudrate if baudrate is not None else current_baudrate
         
         # Initialize with updated configuration
         logger.info(f"Reconfiguring serial: {config_port} at {config_baudrate} baud")
@@ -979,7 +1053,7 @@ async def get_serial_status() -> dict:
         }
 
 @mcp.tool()
-async def delay(input: DelayInput) -> dict:
+async def delay(delay: float) -> dict:
     """Wait for a specified number of seconds.
     
     Args:
@@ -990,18 +1064,18 @@ async def delay(input: DelayInput) -> dict:
     """
     try:
         # Validate input
-        if not isinstance(input.delay, (int, float)) or input.delay < 0:
+        if not isinstance(delay, (int, float)) or delay < 0:
             raise ValueError("Delay must be a positive number")
             
         start_time = time.time()
-        await asyncio.sleep(input.delay)
+        await asyncio.sleep(delay)
         end_time = time.time()
         actual_delay = end_time - start_time
         
         return {
             "success": True,
             "status": "completed",
-            "requested_delay": input.delay,
+            "requested_delay": delay,
             "actual_delay": actual_delay,
             "message": f"Waited for {actual_delay:.3f} seconds"
         }

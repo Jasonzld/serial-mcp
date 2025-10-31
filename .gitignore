@@ -1,0 +1,6 @@
+__pycache__/
+logs/
+dist/
+serial-mcp-rs/target/
+*.log
+serial_MCP.py.backup
