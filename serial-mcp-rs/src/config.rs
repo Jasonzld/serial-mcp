@@ -7,6 +7,10 @@ pub struct Config {
     pub port: Option<String>,
     pub baud_rate: u32,
     pub buffer_length: usize,
+    pub read_chunk_size: usize,
+    pub write_queue_size: usize,
+    pub broadcast_channel_size: usize,
+    pub binary_max_bytes: usize,
 }
 
 impl Default for Config {
@@ -21,6 +25,22 @@ impl Default for Config {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(100),
+            read_chunk_size: env::var("SERIAL_READ_CHUNK_SIZE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(8192),
+            write_queue_size: env::var("SERIAL_WRITE_QUEUE_SIZE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(256),
+            broadcast_channel_size: env::var("SERIAL_BROADCAST_CHANNEL_SIZE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1024),
+            binary_max_bytes: env::var("SERIAL_BINARY_MAX_BYTES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(4096),
         }
     }
 }
