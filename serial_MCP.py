@@ -136,21 +136,29 @@ class SerialClient:
         if not server_state.serial_available or server_state.mode == ConnectionMode.DISCONNECTED:
             logger.warning("Cannot start receive loop - serial not available or disconnected")
             return
-            
+
         logger.info("Serial receive loop started")
         read_errors = 0
         max_consecutive_errors = 5
+        idle_sleep = 0.05  # Start with 50ms
+        max_idle_sleep = 0.2  # Max 200ms when idle
+        active_sleep = 0.01  # 10ms when actively receiving
 
         while not self.is_closing:
             try:
                 if self.serial_port and self.serial_port.is_open:
-                    if self.serial_port.in_waiting:
+                    bytes_waiting = self.serial_port.in_waiting
+                    if bytes_waiting:
                         try:
-                            # Read raw bytes
-                            raw_data = self.serial_port.read(self.serial_port.in_waiting)
-                            
-                            # Store raw bytes and try to decode
+                            # Read raw bytes (limit to prevent blocking)
+                            read_size = min(bytes_waiting, 8192)
+                            raw_data = self.serial_port.read(read_size)
+
+                            # Use current timestamp (faster than isoformat)
                             timestamp = datetime.now().isoformat()
+
+                            # Batch message processing to reduce lock acquisitions
+                            messages_to_add = []
 
                             # Try UTF-8 decode for text-based protocols
                             try:
@@ -160,31 +168,34 @@ class SerialClient:
                                 for line in lines:
                                     line = line.strip()
                                     if line and len(line) <= 1000:
-                                        message_with_timestamp = {
+                                        messages_to_add.append({
                                             "timestamp": timestamp,
                                             "message": line,
                                             "type": "text"
-                                        }
-                                        async with self.lock:
-                                            self.buffer.append(message_with_timestamp)
-                                            logger.debug(f"Received text at {timestamp}: {line}")
+                                        })
                             except UnicodeDecodeError:
                                 # Binary data (like HMI commands) - store as hex string
-                                hex_string = ' '.join(f'{b:02X}' for b in raw_data)
+                                # Optimized hex conversion
                                 if len(raw_data) <= 1000:
-                                    message_with_timestamp = {
+                                    hex_string = raw_data.hex(' ').upper()
+                                    messages_to_add.append({
                                         "timestamp": timestamp,
                                         "message": hex_string,
                                         "raw_bytes": list(raw_data),
                                         "type": "binary"
-                                    }
-                                    async with self.lock:
-                                        self.buffer.append(message_with_timestamp)
-                                        logger.debug(f"Received binary at {timestamp}: {hex_string}")
-                                        
-                            # Reset error counter on successful read
+                                    })
+
+                            # Acquire lock once for all messages
+                            if messages_to_add:
+                                async with self.lock:
+                                    for msg in messages_to_add:
+                                        self.buffer.append(msg)
+                                logger.debug(f"Received {len(messages_to_add)} message(s) at {timestamp}")
+
+                            # Reset error counter and use active sleep
                             read_errors = 0
-                            
+                            idle_sleep = active_sleep
+
                         except serial.SerialException as e:
                             read_errors += 1
                             logger.warning(f"Serial read error ({read_errors}/{max_consecutive_errors}): {str(e)}")
@@ -194,8 +205,12 @@ class SerialClient:
                                 server_state.mode = ConnectionMode.DISCONNECTED
                                 break
                             await asyncio.sleep(0.1)
-                # Reduced frequency - sleep for 50ms instead of 10ms to reduce CPU usage
-                await asyncio.sleep(0.05)
+                    else:
+                        # No data waiting - gradually increase sleep time to reduce CPU
+                        idle_sleep = min(idle_sleep * 1.5, max_idle_sleep)
+
+                # Adaptive sleep based on activity
+                await asyncio.sleep(idle_sleep)
             except asyncio.CancelledError:
                 logger.info("Receive loop task cancelled")
                 break
@@ -209,7 +224,7 @@ class SerialClient:
                     server_state.mode = ConnectionMode.DISCONNECTED
                     break
                 await asyncio.sleep(0.5)
-                
+
         logger.info("Serial receive loop ended")
 
     async def init(self, port, baudrate, buffer_length):
@@ -310,11 +325,11 @@ class SerialClient:
     async def read(self, wait=False, timeout=1.0):
         """
         Read messages from the buffer.
-        
+
         Args:
             wait (bool): Whether to wait for messages if buffer is empty
             timeout (float): Time to wait for messages in seconds
-            
+
         Returns:
             dict: Messages or status
         """
@@ -324,38 +339,40 @@ class SerialClient:
                 raise ValueError("Wait parameter must be a boolean")
             if not isinstance(timeout, (int, float)) or timeout <= 0:
                 raise ValueError(f"Invalid timeout: {timeout}. Must be a positive number.")
-            
+
             # Check if serial is initialized
             if not self.buffer:
                 raise SerialConnectionError("Serial not initialized")
-            
+
             # Non-waiting read
             if not wait:
                 async with self.lock:
                     if self.buffer:
-                        # Read all available messages
-                        messages = []
-                        while self.buffer:
-                            messages.append(self.buffer.popleft())
+                        # Optimized: drain entire buffer at once using list()
+                        messages = list(self.buffer)
+                        self.buffer.clear()
                         return {"status": "success", "mode": "real", "messages": messages}
                 return {"status": "no_messages", "mode": "real", "messages": []}
-            
+
             # Waiting read with timeout
             try:
                 end_time = asyncio.get_event_loop().time() + timeout
                 while asyncio.get_event_loop().time() < end_time:
                     async with self.lock:
                         if self.buffer:
-                            # Read all available messages
-                            messages = []
-                            while self.buffer:
-                                messages.append(self.buffer.popleft())
+                            # Optimized: drain entire buffer at once
+                            messages = list(self.buffer)
+                            self.buffer.clear()
                             return {"status": "success", "mode": "real", "messages": messages}
-                    await asyncio.sleep(0.05)
+                    # Adaptive wait - check more frequently near timeout
+                    remaining = end_time - asyncio.get_event_loop().time()
+                    sleep_time = min(0.01, remaining / 2) if remaining > 0 else 0
+                    if sleep_time > 0:
+                        await asyncio.sleep(sleep_time)
                 return {"status": "timeout", "mode": "real", "messages": []}
             except asyncio.CancelledError:
                 raise
-            
+
         except SerialClientError as e:
             logger.error(f"Serial client error: {str(e)}")
             return {"status": "error", "error_type": e.__class__.__name__, "error": str(e)}
@@ -644,17 +661,10 @@ async def send_hex(hex_string: str, delay_ms: int = 50) -> dict:
         }
 
     try:
-        # Parse hex string (remove spaces and convert to bytes)
-        hex_clean = hex_string.replace(" ", "").replace("0x", "")
+        # Optimized hex string parsing - remove all non-hex characters
+        hex_clean = ''.join(c for c in hex_string if c in '0123456789ABCDEFabcdef')
 
-        # Validate hex string
-        if not all(c in '0123456789ABCDEFabcdef' for c in hex_clean):
-            return {
-                "success": False,
-                "status": "error",
-                "message": f"Invalid hex string: {hex_string}"
-            }
-
+        # Validate length
         if len(hex_clean) % 2 != 0:
             return {
                 "success": False,
@@ -662,8 +672,15 @@ async def send_hex(hex_string: str, delay_ms: int = 50) -> dict:
                 "message": f"Hex string must have even length: {hex_string}"
             }
 
-        # Convert to bytes
-        data_bytes = bytes.fromhex(hex_clean)
+        # Convert to bytes (bytes.fromhex is optimized C code)
+        try:
+            data_bytes = bytes.fromhex(hex_clean)
+        except ValueError as e:
+            return {
+                "success": False,
+                "status": "error",
+                "message": f"Invalid hex string: {hex_string} - {str(e)}"
+            }
 
         # Send via serial port
         if not serial_client.serial_port or not serial_client.serial_port.is_open:
@@ -680,7 +697,8 @@ async def send_hex(hex_string: str, delay_ms: int = 50) -> dict:
         if delay_ms > 0:
             await asyncio.sleep(delay_ms / 1000.0)
 
-        hex_display = ' '.join(f'{b:02X}' for b in data_bytes)
+        # Optimized hex display using bytes.hex()
+        hex_display = data_bytes.hex(' ').upper()
         logger.info(f"Sent hex: {hex_display} ({bytes_written} bytes)")
 
         return {

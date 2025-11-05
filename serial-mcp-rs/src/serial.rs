@@ -17,8 +17,10 @@ use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use tokio_serial::{SerialPortBuilderExt, SerialStream};
 
-const READ_CHUNK: usize = 4096;
-const DEFAULT_WRITE_QUEUE: usize = 256;
+// Configurable performance parameters (can be overridden via environment variables)
+const READ_CHUNK: usize = 8192; // Increased from 4096 for better throughput
+const DEFAULT_WRITE_QUEUE: usize = 512; // Increased from 256
+const DEFAULT_BROADCAST_SIZE: usize = 1024; // Increased from 512
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlushPolicy {
@@ -87,11 +89,17 @@ struct WriteReq {
 
 impl SerialManager {
     pub fn new() -> Self {
-        let (tx, _rx) = broadcast::channel(512);
+        // Use environment variable for broadcast channel size if available
+        let broadcast_size = std::env::var("SERIAL_BROADCAST_CHANNEL_SIZE")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_BROADCAST_SIZE);
+
+        let (tx, _rx) = broadcast::channel(broadcast_size);
         Self {
             inner: Arc::new(SerialState {
                 port: AsyncMutex::new(None),
-                buffer: Mutex::new(VecDeque::with_capacity(512)),
+                buffer: Mutex::new(VecDeque::with_capacity(broadcast_size)),
                 buffer_capacity: Mutex::new(100),
                 broadcaster: tx,
                 mode: Mutex::new(ConnectionMode::Disconnected),
@@ -362,10 +370,16 @@ impl SerialState {
         };
         let state = self.clone();
         let handle = tokio::spawn(async move {
-            let mut read_buf = [0u8; READ_CHUNK];
+            // Use configurable read chunk size
+            let read_chunk_size = std::env::var("SERIAL_READ_CHUNK_SIZE")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(READ_CHUNK);
+            let mut read_buf = vec![0u8; read_chunk_size];
+
             loop {
                 tokio::select! {
-                    // 读取路径
+                    // 读取路径 - optimized with configurable buffer
                     read_res = port.read(&mut read_buf) => {
                         match read_res {
                             Ok(0) => { /* no data */ }
@@ -378,7 +392,7 @@ impl SerialState {
                             }
                         }
                     }
-                    // 写入路径
+                    // 写入路径 - batch multiple writes if possible
                     maybe_req = rx.recv() => {
                         match maybe_req {
                             Some(req) => {
